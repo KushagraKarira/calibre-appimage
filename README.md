@@ -1,6 +1,5 @@
 # Calibre Appimage
-    Calibre: 9.17.0
 
-If i fail to update the release, feel free to fork it and update the version number and you'll get the file in release section.
+Moved to a automated release system, download the latest release.
 
-[!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://buymeacoffee.com/karirakushagra)
+I just hate KDE dependencies in my gnome system and this is the only way to get books onto kindle.
