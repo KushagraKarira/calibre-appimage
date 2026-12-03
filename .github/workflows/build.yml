@@ -2,39 +2,58 @@ name: Build Calibre AppImage Release
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * *" # Check daily at 06:00 UTC
   push:
     branches:
       - "**" # Trigger on push to any branch
     tags:
       - "!**" # Do NOT trigger on tags
 
+permissions:
+  contents: write
+
 jobs:
   build:
     name: Build AppImage
-    runs-on: ubuntu-latest # Use the latest Ubuntu runner
+    runs-on: ubuntu-latest
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4 # Use the latest version of the checkout action
+        uses: actions/checkout@v4
 
-      - name: Install dependencies
-        run: |
-          set -euxo pipefail
-          sudo apt-get update
-          sudo apt-get install -y fuse libfuse2
-
-      - name: Get Calibre version from README
+      - name: Get latest Calibre release from GitHub
         id: get_version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
-          VERSION=$(grep -oP "Calibre:\s*\K\S+" README.md)
-          if [ -z "$VERSION" ]; then
-            echo "::error::Could not find Calibre version in README.md. Ensure it has a line like 'Calibre: X.Y.Z'"
+          RELEASE_JSON=$(curl -fsSL \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            "https://api.github.com/repos/kovidgoyal/calibre/releases/latest")
+
+          TAG_NAME=$(echo "$RELEASE_JSON" | jq -r '.tag_name // empty')
+          VERSION="${TAG_NAME#v}"
+          DOWNLOAD_URL=$(echo "$RELEASE_JSON" | jq -r '.assets[] | select(.name | endswith("-x86_64.txz")) | .browser_download_url' | head -n 1)
+
+          if [ -z "$VERSION" ] || [ -z "$DOWNLOAD_URL" ]; then
+            echo "::error::Could not resolve latest Calibre version or x86_64 tarball URL from GitHub releases."
             exit 1
           fi
-          echo "CALIBRE_VERSION=$VERSION" >> $GITHUB_OUTPUT
+
+          if gh release view "v$VERSION" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release v$VERSION already exists. Skipping build."
+            echo "EXISTS=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "EXISTS=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "CALIBRE_VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "DOWNLOAD_URL=$DOWNLOAD_URL" >> "$GITHUB_OUTPUT"
 
       - name: Make Calibre AppDir structure
+        if: steps.get_version.outputs.EXISTS != 'true'
         run: |
           set -euxo pipefail
           rm -rf build/
@@ -65,10 +84,11 @@ jobs:
           Exec=lrfviewer %f
           EOF
 
-          # AppRun: simple launcher script
+          # AppRun: expose bundled tools on PATH and launch calibre
           cat > "$APPDIR/AppRun" << 'EOF'
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
+          export PATH="$HERE/usr/bin:$PATH"
           exec "$HERE/usr/bin/calibre" "$@"
           EOF
           chmod +x "$APPDIR/AppRun"
@@ -77,8 +97,9 @@ jobs:
           mkdir -p "$APPDIR/usr/bin"
           pushd "$APPDIR/usr/bin"
           CALIBRE_VERSION='${{ steps.get_version.outputs.CALIBRE_VERSION }}'
-          echo "Downloading Calibre $CALIBRE_VERSION"
-          curl -L "https://download.calibre-ebook.com/$CALIBRE_VERSION/calibre-$CALIBRE_VERSION-x86_64.txz" | tar -xJf -
+          DOWNLOAD_URL='${{ steps.get_version.outputs.DOWNLOAD_URL }}'
+          echo "Downloading Calibre $CALIBRE_VERSION from $DOWNLOAD_URL"
+          curl -fsSL "$DOWNLOAD_URL" | tar -xJf -
           popd
 
           # Icon: try common paths
@@ -90,28 +111,28 @@ jobs:
             echo "::warning::Icon not found; proceeding without setting a custom icon"
           fi
 
-          # Optional: include README
-          cp README.md "$APPDIR/" || true
-
           echo "Contents of $APPDIR:"
           ls -lah "$APPDIR"
           echo "Contents of $APPDIR/usr/bin:"
           ls -lah "$APPDIR/usr/bin"
 
       - name: Get appimagetool
+        if: steps.get_version.outputs.EXISTS != 'true'
         run: |
           set -euxo pipefail
-          curl -L -o appimagetool-x86_64.AppImage https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL -o appimagetool-x86_64.AppImage https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool-x86_64.AppImage
 
       - name: Make AppImage
+        if: steps.get_version.outputs.EXISTS != 'true'
         run: |
           set -euxo pipefail
           # Using Calibre.AppDir ensures output name base is 'Calibre'
-          ./appimagetool-x86_64.AppImage build/Calibre.AppDir
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool-x86_64.AppImage build/Calibre.AppDir
 
-      - name: List files and rename AppImage
+      - name: Rename AppImage and generate checksum
         id: rename_appimage
+        if: steps.get_version.outputs.EXISTS != 'true'
         run: |
           set -euxo pipefail
           CALIBRE_VERSION='${{ steps.get_version.outputs.CALIBRE_VERSION }}'
@@ -122,14 +143,15 @@ jobs:
             exit 1
           fi
           APPIMAGE_NAME="Calibre-$CALIBRE_VERSION-x86_64.AppImage"
-          MD5_NAME="$APPIMAGE_NAME.md5"
+          SHA256_NAME="$APPIMAGE_NAME.sha256"
           mv "$SRC" "$APPIMAGE_NAME"
-          md5sum "$APPIMAGE_NAME" > "$MD5_NAME"
+          sha256sum "$APPIMAGE_NAME" > "$SHA256_NAME"
           ls -lah
-          echo "APPIMAGE_NAME=$APPIMAGE_NAME" >> $GITHUB_OUTPUT
-          echo "MD5_NAME=$MD5_NAME" >> $GITHUB_OUTPUT
+          echo "APPIMAGE_NAME=$APPIMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "SHA256_NAME=$SHA256_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release and Upload Assets
+        if: steps.get_version.outputs.EXISTS != 'true'
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -140,9 +162,10 @@ jobs:
             Appimage for Calibre version ${{ steps.get_version.outputs.CALIBRE_VERSION }}.
             [Changelog](https://calibre-ebook.com/whats-new)
             Support Kushagra :
-            [!["Buy Me A Coffee"](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://buymeacoffee.com/karirakushagra)
+            [[https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png]](https://buymeacoffee.com/karirakushagra)
           draft: false
           prerelease: false
+          fail_on_unmatched_files: true
           files: |
             ${{ steps.rename_appimage.outputs.APPIMAGE_NAME }}
-            ${{ steps.rename_appimage.outputs.MD5_NAME }}
+            ${{ steps.rename_appimage.outputs.SHA256_NAME }}
