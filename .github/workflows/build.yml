@@ -7,6 +7,8 @@ on:
   push:
     branches:
       - main
+    paths:
+      - ".github/workflows/build.yml"
 
 permissions:
   contents: read
@@ -19,13 +21,16 @@ jobs:
   check:
     name: Check Latest Calibre Release
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
       exists: ${{ steps.get_version.outputs.exists }}
       calibre_version: ${{ steps.get_version.outputs.calibre_version }}
-      download_url: ${{ steps.get_version.outputs.download_url }}
-      expected_sha256: ${{ steps.get_version.outputs.expected_sha256 }}
+      x86_64_url: ${{ steps.get_version.outputs.x86_64_url }}
+      x86_64_sha256: ${{ steps.get_version.outputs.x86_64_sha256 }}
+      arm64_url: ${{ steps.get_version.outputs.arm64_url }}
+      arm64_sha256: ${{ steps.get_version.outputs.arm64_sha256 }}
 
     steps:
       - name: Get latest Calibre release from GitHub
@@ -37,29 +42,43 @@ jobs:
           set -euo pipefail
 
           RELEASE_JSON="$(gh api repos/kovidgoyal/calibre/releases/latest)"
-
           TAG_NAME="$(printf '%s' "$RELEASE_JSON" | jq -r '.tag_name // empty')"
           VERSION="${TAG_NAME#v}"
-          ASSET_JSON="$(printf '%s' "$RELEASE_JSON" | jq -c '(.assets // []) | map(select(.name | endswith("-x86_64.txz"))) | first // empty')"
-          DOWNLOAD_URL="$(printf '%s' "$ASSET_JSON" | jq -r '.browser_download_url // empty')"
-          DIGEST="$(printf '%s' "$ASSET_JSON" | jq -r '.digest // empty')"
 
           if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
             echo "::error::Invalid or missing Calibre version: '$VERSION'"
             exit 1
           fi
 
-          EXPECTED_URL="https://github.com/kovidgoyal/calibre/releases/download/v${VERSION}/calibre-${VERSION}-x86_64.txz"
-          if [[ "$DOWNLOAD_URL" != "$EXPECTED_URL" ]]; then
-            echo "::error::Unexpected download URL: '$DOWNLOAD_URL' (expected '$EXPECTED_URL')"
-            exit 1
-          fi
+          extract_asset() {
+            local suffix="$1"
+            local label="$2"
+            local asset_json url digest sha256 expected_url
 
-          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Missing or invalid SHA-256 digest for Calibre asset: '$DIGEST'"
-            exit 1
-          fi
-          EXPECTED_SHA256="${DIGEST#sha256:}"
+            asset_json="$(printf '%s' "$RELEASE_JSON" | jq -c --arg s "$suffix" '(.assets // []) | map(select(.name | endswith($s))) | first // empty')"
+            url="$(printf '%s' "$asset_json" | jq -r '.browser_download_url // empty')"
+            digest="$(printf '%s' "$asset_json" | jq -r '.digest // empty')"
+
+            expected_url="https://github.com/kovidgoyal/calibre/releases/download/v${VERSION}/calibre-${VERSION}${suffix}"
+            if [[ "$url" != "$expected_url" ]]; then
+              echo "::error::Unexpected ${label} download URL: '$url' (expected '$expected_url')"
+              exit 1
+            fi
+
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Missing or invalid SHA-256 digest for ${label} asset: '$digest'"
+              exit 1
+            fi
+            sha256="${digest#sha256:}"
+
+            {
+              echo "${label}_url=${url}"
+              echo "${label}_sha256=${sha256}"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          extract_asset "-x86_64.txz" "x86_64"
+          extract_asset "-arm64.txz" "arm64"
 
           if API_ERR="$(gh api "repos/${REPO}/releases/tags/v${VERSION}" 2>&1 >/dev/null)"; then
             echo "Release v${VERSION} already exists. Skipping build."
@@ -72,38 +91,52 @@ jobs:
             exit 1
           fi
 
-          {
-            echo "calibre_version=${VERSION}"
-            echo "download_url=${DOWNLOAD_URL}"
-            echo "expected_sha256=${EXPECTED_SHA256}"
-          } >> "$GITHUB_OUTPUT"
+          echo "calibre_version=${VERSION}" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build AppImage
+    name: Build AppImage (${{ matrix.calibre_arch }})
     needs: check
     if: needs.check.outputs.exists != 'true'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
     permissions:
       contents: read
-    outputs:
-      appimage_name: ${{ steps.package.outputs.appimage_name }}
-      sha256_name: ${{ steps.package.outputs.sha256_name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - calibre_arch: x86_64
+            appimage_arch: x86_64
+            runner: ubuntu-latest
+            download_url_key: x86_64_url
+            sha256_key: x86_64_sha256
+          - calibre_arch: arm64
+            appimage_arch: aarch64
+            runner: ubuntu-24.04-arm
+            download_url_key: arm64_url
+            sha256_key: arm64_sha256
 
     env:
       CALIBRE_VERSION: ${{ needs.check.outputs.calibre_version }}
-      DOWNLOAD_URL: ${{ needs.check.outputs.download_url }}
-      EXPECTED_SHA256: ${{ needs.check.outputs.expected_sha256 }}
-      APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
-      APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
-      RUNTIME_URL: https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
-      RUNTIME_SHA256: 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d
+      CALIBRE_ARCH: ${{ matrix.calibre_arch }}
+      APPIMAGE_ARCH: ${{ matrix.appimage_arch }}
+      DOWNLOAD_URL: ${{ needs.check.outputs[matrix.download_url_key] }}
+      EXPECTED_SHA256: ${{ needs.check.outputs[matrix.sha256_key] }}
+      APPIMAGETOOL_TAG: "1.9.1"
+      RUNTIME_TAG: "20251108"
 
     steps:
+      - name: Install zsync
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends zsync
+
       - name: Download and verify Calibre tarball
         run: |
           set -euo pipefail
-          echo "Downloading Calibre ${CALIBRE_VERSION} from ${DOWNLOAD_URL}"
-          curl -fsSL -o calibre.txz "$DOWNLOAD_URL"
+          echo "Downloading Calibre ${CALIBRE_VERSION} (${CALIBRE_ARCH}) from ${DOWNLOAD_URL}"
+          curl -fsSL --retry 3 --retry-all-errors -o calibre.txz "$DOWNLOAD_URL"
           echo "${EXPECTED_SHA256}  calibre.txz" | sha256sum -c -
 
       - name: Make Calibre AppDir structure
@@ -122,6 +155,7 @@ jobs:
           Comment=E-book library management: Convert, view, share, catalogue all your e-books
           Exec=calibre %F
           Icon=calibre
+          StartupWMClass=calibre-gui
           MimeType=application/x-mobipocket-ebook;application/epub+zip;x-content/ebook-reader
           Categories=Office;Graphics;Viewer;
           X-GNOME-UsesNotifications=true
@@ -174,7 +208,7 @@ jobs:
           tar -xJf calibre.txz -C "$APPDIR/usr/bin"
           rm -f calibre.txz
 
-          # Icon: try common paths
+          # Icon: try common paths and link .DirIcon
           if [ -f "$APPDIR/usr/bin/resources/images/apple-touch-icon.png" ]; then
             cp "$APPDIR/usr/bin/resources/images/apple-touch-icon.png" "$APPDIR/calibre.png"
           elif [ -f "$APPDIR/usr/bin/resources/content-server/calibre.png" ]; then
@@ -182,56 +216,83 @@ jobs:
           else
             echo "::warning::Icon not found; proceeding without setting a custom icon"
           fi
+          if [ -f "$APPDIR/calibre.png" ]; then
+            ln -sf calibre.png "$APPDIR/.DirIcon"
+          fi
 
-          # Ensure world-readable/traversable permissions (fixes mode 0700 warning on resources/locales)
+          # Ensure world-readable/traversable permissions
           chmod -R a+rX "$APPDIR"
 
-          echo "Contents of $APPDIR:"
-          ls -lah "$APPDIR"
-          echo "Contents of $APPDIR/usr/bin:"
-          ls -lah "$APPDIR/usr/bin"
-
       - name: Download and verify pinned appimagetool and runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -fsSL -o appimagetool-x86_64.AppImage "$APPIMAGETOOL_URL"
-          echo "${APPIMAGETOOL_SHA256}  appimagetool-x86_64.AppImage" | sha256sum -c -
-          chmod +x appimagetool-x86_64.AppImage
 
-          curl -fsSL -o runtime-x86_64 "$RUNTIME_URL"
-          echo "${RUNTIME_SHA256}  runtime-x86_64" | sha256sum -c -
+          download_and_verify() {
+            local repo="$1"
+            local tag="$2"
+            local asset_name="$3"
+            local out_file="$4"
 
-      - name: Make AppImage and generate checksum
+            local json url digest expected_sha256
+            json="$(gh api "repos/${repo}/releases/tags/${tag}")"
+            url="$(printf '%s' "$json" | jq -r --arg n "$asset_name" '(.assets // []) | map(select(.name == $n)) | first | .browser_download_url // empty')"
+            digest="$(printf '%s' "$json" | jq -r --arg n "$asset_name" '(.assets // []) | map(select(.name == $n)) | first | .digest // empty')"
+
+            if [[ -z "$url" ]]; then
+              echo "::error::Asset '${asset_name}' not found in ${repo}@${tag}"
+              exit 1
+            fi
+
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Missing or invalid SHA-256 digest for ${asset_name}: '${digest}'"
+              exit 1
+            fi
+            expected_sha256="${digest#sha256:}"
+
+            curl -fsSL --retry 3 --retry-all-errors -o "$out_file" "$url"
+            echo "${expected_sha256}  ${out_file}" | sha256sum -c -
+          }
+
+          download_and_verify "AppImage/appimagetool" "$APPIMAGETOOL_TAG" "appimagetool-${APPIMAGE_ARCH}.AppImage" "appimagetool-${APPIMAGE_ARCH}.AppImage"
+          chmod +x "appimagetool-${APPIMAGE_ARCH}.AppImage"
+
+          download_and_verify "AppImage/type2-runtime" "$RUNTIME_TAG" "runtime-${APPIMAGE_ARCH}" "runtime-${APPIMAGE_ARCH}"
+
+      - name: Make AppImage, zsync update file, and checksum
         id: package
         run: |
           set -euo pipefail
-          # Using Calibre.AppDir ensures output name base is 'Calibre'
-          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool-x86_64.AppImage --runtime-file runtime-x86_64 build/Calibre.AppDir
-
-          SRC="Calibre-x86_64.AppImage"
-          if [ ! -f "$SRC" ]; then
-            echo "::error::Expected $SRC not found. Listing workspace:"
-            ls -lah
-            exit 1
-          fi
-
-          APPIMAGE_NAME="Calibre-${CALIBRE_VERSION}-x86_64.AppImage"
+          APPIMAGE_NAME="Calibre-${CALIBRE_VERSION}-${CALIBRE_ARCH}.AppImage"
+          ZSYNC_NAME="${APPIMAGE_NAME}.zsync"
           SHA256_NAME="${APPIMAGE_NAME}.sha256"
-          mv "$SRC" "dist/${APPIMAGE_NAME}"
+          UPDATE_INFO="gh-releases-zsync|KushagraKarira|calibre-appimage|latest|Calibre-*-${CALIBRE_ARCH}.AppImage.zsync"
+
           (
             cd dist
+            ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 \
+              "${GITHUB_WORKSPACE}/appimagetool-${APPIMAGE_ARCH}.AppImage" \
+              --runtime-file "${GITHUB_WORKSPACE}/runtime-${APPIMAGE_ARCH}" \
+              -u "$UPDATE_INFO" \
+              "${GITHUB_WORKSPACE}/build/Calibre.AppDir" \
+              "$APPIMAGE_NAME"
+
+            test -s "$ZSYNC_NAME"
             sha256sum "$APPIMAGE_NAME" > "$SHA256_NAME"
           )
 
           ls -lah dist/
           {
             echo "appimage_name=${APPIMAGE_NAME}"
+            echo "zsync_name=${ZSYNC_NAME}"
             echo "sha256_name=${SHA256_NAME}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Smoke test AppImage package
         env:
           APPIMAGE_NAME: ${{ steps.package.outputs.appimage_name }}
+          ZSYNC_NAME: ${{ steps.package.outputs.zsync_name }}
           SHA256_NAME: ${{ steps.package.outputs.sha256_name }}
         run: |
           set -euo pipefail
@@ -240,6 +301,7 @@ jobs:
             sha256sum -c "$SHA256_NAME"
             test -s "$APPIMAGE_NAME"
             test -x "$APPIMAGE_NAME"
+            test -s "$ZSYNC_NAME"
           )
 
           # Verify embedded AppImage runtime can extract metadata cleanly
@@ -252,12 +314,15 @@ jobs:
             test -x squashfs-root/AppRun
             test -f squashfs-root/calibre.desktop
           )
+
+          # Verify bundled CLI binary actually executes
+          APPIMAGE_EXTRACT_AND_RUN=1 "${GITHUB_WORKSPACE}/dist/${APPIMAGE_NAME}" calibredb --version
           echo "Smoke test passed for ${APPIMAGE_NAME}"
 
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: calibre-appimage
+          name: calibre-appimage-${{ matrix.calibre_arch }}
           path: dist/
           if-no-files-found: error
           compression-level: 0
@@ -266,34 +331,40 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [check, build]
-    if: needs.check.outputs.exists != 'true'
+    if: needs.check.outputs.exists != 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
+    env:
+      CALIBRE_VERSION: ${{ needs.check.outputs.calibre_version }}
 
     steps:
-      - name: Download AppImage artifact
+      - name: Download AppImage artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: calibre-appimage
+          pattern: calibre-appimage-*
           path: dist/
+          merge-multiple: true
 
-      - name: Verify artifact checksum
-        env:
-          SHA256_NAME: ${{ needs.build.outputs.sha256_name }}
+      - name: Verify artifact checksums
         run: |
           set -euo pipefail
           cd dist
-          sha256sum -c "$SHA256_NAME"
+          for f in *.sha256; do
+            sha256sum -c "$f"
+          done
           ls -lah
 
       - name: Create GitHub Release and Upload Assets
         uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
-          tag_name: v${{ needs.check.outputs.calibre_version }}
-          name: Calibre AppImage v${{ needs.check.outputs.calibre_version }}
+          tag_name: v${{ env.CALIBRE_VERSION }}
+          name: Calibre AppImage v${{ env.CALIBRE_VERSION }}
           body: |
-            AppImage for Calibre version ${{ needs.check.outputs.calibre_version }}.
+            AppImage for Calibre version ${{ env.CALIBRE_VERSION }} (`x86_64` and `arm64`).
+            Supports in-place updates via **AppImageUpdate** / **Gear Lever** (`.zsync` files included).
+            CLI tools can be invoked via `./Calibre-${{ env.CALIBRE_VERSION }}-<arch>.AppImage <tool>` (e.g. `ebook-convert`, `calibredb`, `ebook-viewer`).
             [Changelog](https://calibre-ebook.com/whats-new)
             Support Kushagra :
             [![Buy Me A Coffee](https://www.buymeacoffee.com/assets/img/custom_images/orange_img.png)](https://buymeacoffee.com/karirakushagra)
@@ -301,5 +372,9 @@ jobs:
           prerelease: false
           fail_on_unmatched_files: true
           files: |
-            dist/${{ needs.build.outputs.appimage_name }}
-            dist/${{ needs.build.outputs.sha256_name }}
+            dist/Calibre-${{ env.CALIBRE_VERSION }}-x86_64.AppImage
+            dist/Calibre-${{ env.CALIBRE_VERSION }}-x86_64.AppImage.zsync
+            dist/Calibre-${{ env.CALIBRE_VERSION }}-x86_64.AppImage.sha256
+            dist/Calibre-${{ env.CALIBRE_VERSION }}-arm64.AppImage
+            dist/Calibre-${{ env.CALIBRE_VERSION }}-arm64.AppImage.zsync
+            dist/Calibre-${{ env.CALIBRE_VERSION }}-arm64.AppImage.sha256
