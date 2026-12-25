@@ -5,8 +5,16 @@ updates:
     schedule:
       interval: "weekly"
       day: "monday"
-      time: "06:00"
+      time: "08:00"
       timezone: "UTC"
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     commit-message:
       prefix: "ci"
+      include: "scope"
+    labels:
+      - "dependencies"
+      - "github-actions"
