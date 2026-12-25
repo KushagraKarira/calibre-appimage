@@ -14,4 +14,4 @@ sha256sum -c Calibre-*-x86_64.AppImage.sha256
 
 Bundled CLI/helper tools can also be invoked by passing the tool name (e.g., `./Calibre-*-x86_64.AppImage ebook-viewer`) or via a symlink named after the tool (`calibre`, `ebook-viewer`, `ebook-edit`, `lrfviewer`, `ebook-convert`, `calibredb`, `calibre-server`, `calibre-debug`).
 
-> **Note:** On newer Ubuntu/Debian systems without FUSE 2 (`libfuse2` / `libfuse2t64`), run with `--appimage-extract-and-run`.
+> **Note:** These builds use the static AppImage `type2-runtime`, so `libfuse2` is not required. If FUSE mounting is unavailable (for example in containers, without `/dev/fuse`, or without `fusermount`/`fusermount3`), run with `--appimage-extract-and-run` (or extract once with `--appimage-extract` and run `./squashfs-root/AppRun`).
